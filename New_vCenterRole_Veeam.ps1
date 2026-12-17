@@ -2,7 +2,7 @@
 .SYNOPSIS
     New_vCenterRole_Veeam.ps1 - PowerShell Script to create a new vCenter Role with all the required permission for Veeam Backup & Replication.
 .DESCRIPTION
-    This script is used to create a new role on your vCenter server.
+    This script is used to create a new role on your vCenter server or on a standalone ESXi host.
     The newly created role will be filled with the needed permissions for using it with Veeam Backup & Replication
     The permissions are based on the Veeam Help Center Cumulative Permissions and can be found here: https://helpcenter.veeam.com/docs/vbr/permissions/cumulativepermissions.html
 .OUTPUTS
@@ -11,6 +11,7 @@
     Author        Falko Banaszak, https://virtualhome.blog, Twitter: @Falko_Banaszak
     Contributor   Dean Lewis, https://veducate.co.uk, Twitter: @SaintDLE
     Contributor   Rasmus Haslund, https://rasmushaslund.com, X: @haslund
+    Contributor   infime-it, https://github.com/infime-it (standalone ESXi support, PR #9)
 
     Change Log    V1.00, 21/04/2020 - Initial version: Creates a new vCenter role with privileges required for Veeam Backup & Replication operations
     Change Log    V2.00, 06/08/2021 - Second version: Updated the script to use the Veeam Backup & Replication Version 11 cumulative privileges
@@ -22,6 +23,9 @@
                                        so both VCF.PowerCLI and the legacy VMware.PowerCLI work; resolve privileges in bulk with
                                        per-ID fallback; hardened error handling around connect, role creation and permission
                                        assignment; disconnect only the session the script opened; fixed exit codes and messaging
+    Change Log    V4.10, 17/12/2026 - Added Sessions.ValidateSession (VBR 13.2 file-level restore over VIX); standalone ESXi
+                                       host support (auto-detected, local account creation, root-level permission); existing-role
+                                       check now compares only privileges that exist on the connected server
 
 .LICENSE
     MIT License
@@ -46,9 +50,9 @@
 #Requires -Version 5.1
 
 # Here are all necessary and cumulative vCenter Privileges needed for all operations of Veeam Backup & Replication V13.
-# Note: some privilege IDs only exist on specific vSphere versions (see inline comments). The script resolves each
-# privilege individually and skips any that do not exist on the connected vCenter, so an unsupported ID is a warning,
-# not a fatal error.
+# Note: some privilege IDs only exist on specific vSphere versions or only on vCenter (see inline comments). The script
+# resolves each privilege individually and skips any that do not exist on the connected vCenter or standalone ESXi host,
+# so an unsupported ID is a warning, not a fatal error. A standalone ESXi host uses the same list.
 $VeeamPrivileges = @(
 'Cryptographer.Access',
 'Cryptographer.AddDisk',
@@ -164,7 +168,7 @@ function Resolve-VeeamPrivilege {
                 Get-VIPrivilege -Id $id -Server $Server -ErrorAction Stop
             }
             catch {
-                Write-Warning "Privilege not available on this vCenter, skipping: $id"
+                Write-Warning "Privilege not available on this server, skipping: $id"
             }
         }
         return $resolved
@@ -190,14 +194,14 @@ catch {
 Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -Scope Session -Confirm:$false | Out-Null
 
 # Get the vCenter Server Name to connect to
-$vCenterServer = (Read-Host "Enter vCenter Server host name (DNS with FQDN or IP address)").Trim()
+$vCenterServer = (Read-Host "Enter vCenter Server or standalone ESXi host name (DNS with FQDN or IP address)").Trim()
 if ([string]::IsNullOrWhiteSpace($vCenterServer)) {
     Write-Host "Error: vCenter Server host name cannot be empty." -ForegroundColor Red
     exit 1
 }
 
 # Get User to connect to vCenter Server
-$vCenterUser = (Read-Host "Enter your user name (DOMAIN\User or user@domain.com)").Trim()
+$vCenterUser = (Read-Host "Enter your user name (vCenter: DOMAIN\User or user@domain.com, ESXi: root or a local admin)").Trim()
 if ([string]::IsNullOrWhiteSpace($vCenterUser)) {
     Write-Host "Error: User name cannot be empty." -ForegroundColor Red
     exit 1
@@ -221,6 +225,21 @@ catch {
 }
 Write-Host "Connected to your vCenter server $vCenterServer" -ForegroundColor Green
 
+# Detect whether we are talking to vCenter (vpx) or a standalone ESXi host (embeddedEsx)
+$isEsxi = $false
+switch ($viConnection.ProductLine) {
+    'vpx'         { $isEsxi = $false }
+    'embeddedEsx' {
+        $isEsxi = $true
+        Write-Host "$vCenterServer is a standalone ESXi host; privileges that only exist on vCenter will be skipped." -ForegroundColor Yellow
+    }
+    default {
+        Write-Host "Error: $vCenterServer is neither a vCenter Server nor a standalone ESXi host (product line: $($viConnection.ProductLine))." -ForegroundColor Red
+        Disconnect-VIServer -Server $viConnection -Confirm:$false -ErrorAction SilentlyContinue
+        exit 1
+    }
+}
+
 # Everything from here on runs against a live connection - wrap in try/finally so the session is always closed
 $completedSuccessfully = $false
 try {
@@ -239,29 +258,25 @@ try {
         # Get the current privileges of the role
         $currentPrivileges = $existingRole.PrivilegeList | Sort-Object
 
-        # Compare the current privileges with the required privileges
-        $missingPrivileges = $VeeamPrivileges | Where-Object { $_ -notin $currentPrivileges }
+        # Compare the current privileges with the required privileges that exist on this server, so IDs the
+        # server does not offer (vCenter-only on ESXi, VMC-only on-prem) are not reported as missing on every run
+        $availablePrivileges = @(Resolve-VeeamPrivilege -Ids $VeeamPrivileges -Server $viConnection)
+        $missingPrivileges = @($availablePrivileges | Where-Object { $_.Id -notin $currentPrivileges })
 
-        if ($missingPrivileges) {
+        if ($missingPrivileges.Count -gt 0) {
             Write-Host "The role $NewRole is missing the following privileges:" -ForegroundColor Yellow
-            Write-Host ($missingPrivileges -join "`n")
+            Write-Host (($missingPrivileges | ForEach-Object { $_.Id }) -join "`n")
 
             # Ask the user whether they want to add the missing privileges
             $choice = Read-Host "Do you want to add the missing privileges to the role $NewRole? (yes/no)"
             if ($choice -eq "yes") {
-                # Resolve and add ONLY the missing privileges to the role
-                $privilegesToAdd = Resolve-VeeamPrivilege -Ids $missingPrivileges -Server $viConnection
-                if ($privilegesToAdd) {
-                    try {
-                        Set-VIRole -Role $existingRole -AddPrivilege $privilegesToAdd -ErrorAction Stop | Out-Null
-                        Write-Host "The missing privileges have been added to the role $NewRole." -ForegroundColor Green
-                    }
-                    catch {
-                        Write-Host "Error: Could not add privileges to the role $NewRole. $($_.Exception.Message)" -ForegroundColor Red
-                    }
+                # Add ONLY the missing (already resolved) privileges to the role
+                try {
+                    Set-VIRole -Role $existingRole -AddPrivilege $missingPrivileges -ErrorAction Stop | Out-Null
+                    Write-Host "The missing privileges have been added to the role $NewRole." -ForegroundColor Green
                 }
-                else {
-                    Write-Host "None of the missing privileges could be resolved on this vCenter; nothing was added." -ForegroundColor Yellow
+                catch {
+                    Write-Host "Error: Could not add privileges to the role $NewRole. $($_.Exception.Message)" -ForegroundColor Red
                 }
             }
             else {
@@ -292,18 +307,58 @@ try {
         Get-VIRole -Name $NewRole -Server $viConnection | Select-Object Description, PrivilegeList, Server, Name | Format-List
 
         # Ask if a user should be assigned to the role
-        $assignUser = Read-Host "Do you want to assign a user to the role $NewRole? This will be added at the root level of vCenter. (yes/no)"
+        $assignUser = Read-Host "Do you want to assign a user to the role $NewRole? This will be added at the root level of the server. (yes/no)"
         if ($assignUser -eq "yes") {
             # Get the user information
-            $userName = (Read-Host "Enter the user name (DOMAIN\User or user@domain.com)").Trim()
-            if ([string]::IsNullOrWhiteSpace($userName)) {
-                Write-Host "Error: User name cannot be empty; no permission was assigned." -ForegroundColor Red
+            if ($isEsxi) {
+                $userName = (Read-Host "Enter the local ESXi user name (for example svc-veeam)").Trim()
             }
             else {
-                # Locate the vCenter root (Datacenters folder) - there should be exactly one
-                $rootFolder = Get-Folder "Datacenters" -Type Datacenter -Server $viConnection -ErrorAction SilentlyContinue | Where-Object { $null -eq $_.ParentId }
+                $userName = (Read-Host "Enter the user name (DOMAIN\User or user@domain.com)").Trim()
+            }
+            $userReady = $true
+            if ([string]::IsNullOrWhiteSpace($userName)) {
+                Write-Host "Error: User name cannot be empty; no permission was assigned." -ForegroundColor Red
+                $userReady = $false
+            }
+            elseif ($isEsxi -and -not (Get-VMHostAccount -Id $userName -Server $viConnection -ErrorAction SilentlyContinue)) {
+                # Standalone ESXi: offer to create the local account if it does not exist yet
+                $createUser = Read-Host "The local user $userName does not exist on $vCenterServer. Create it now? (yes/no)"
+                if ($createUser -eq "yes") {
+                    $userPassword = Read-Host "Enter a password for $userName (must meet the ESXi password policy)" -AsSecureString:$true
+                    try {
+                        # New-VMHostAccount only accepts a plain-text password; keep it in memory for this call only
+                        $plainPassword = [System.Net.NetworkCredential]::new('', $userPassword).Password
+                        New-VMHostAccount -Id $userName -Password $plainPassword -Description 'Veeam Backup & Replication service account' -Server $viConnection -ErrorAction Stop | Out-Null
+                        Write-Host "The local user $userName has been created." -ForegroundColor Green
+                    }
+                    catch {
+                        Write-Host "Error: Could not create the local user $userName. $($_.Exception.Message)" -ForegroundColor Red
+                        $userReady = $false
+                    }
+                    finally {
+                        $plainPassword = $null
+                    }
+                }
+                else {
+                    Write-Host "No permission was assigned; create the user and re-run the script to assign it." -ForegroundColor Yellow
+                    $userReady = $false
+                }
+            }
+
+            if ($userReady) {
+                # Locate the root of the inventory - there should be exactly one
+                if ($isEsxi) {
+                    # On a standalone ESXi host the root folder is ha-folder-root; take it from the ServiceInstance
+                    $serviceInstance = Get-View ServiceInstance -Server $viConnection
+                    $rootFolder = Get-VIObjectByVIView -MORef $serviceInstance.Content.RootFolder -Server $viConnection -ErrorAction SilentlyContinue
+                }
+                else {
+                    # vCenter root (Datacenters folder)
+                    $rootFolder = Get-Folder "Datacenters" -Type Datacenter -Server $viConnection -ErrorAction SilentlyContinue | Where-Object { $null -eq $_.ParentId }
+                }
                 if (-not $rootFolder -or @($rootFolder).Count -ne 1) {
-                    Write-Host "Error: Could not unambiguously locate the vCenter root folder; no permission was assigned." -ForegroundColor Red
+                    Write-Host "Error: Could not unambiguously locate the root folder; no permission was assigned." -ForegroundColor Red
                 }
                 else {
                     # Assign the user to the role
