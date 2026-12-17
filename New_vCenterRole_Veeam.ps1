@@ -91,6 +91,7 @@ $VeeamPrivileges = @(
 'Resource.DeletePool',
 'Resource.EditPool',
 'Resource.HotMigrate',
+'Sessions.ValidateSession',        # Veeam 13.2 file-level restore over VIX
 'StoragePod.Config',
 'StorageProfile.Apply',            # vSphere 8.x and later
 'StorageProfile.Update',
