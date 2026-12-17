@@ -96,7 +96,7 @@ $VeeamPrivileges = @(
 'StorageProfile.Apply',            # vSphere 8.x and later
 'StorageProfile.Update',
 'StorageProfile.View',
-'StorageProfile.ViewPermissions',  # vSphere 8.x and later
+'StorageProfile.ViewPermissions',  # vSphere 8.x and later (VMware Cloud on AWS only)
 'System.Anonymous',
 'System.Read',
 'System.View',
